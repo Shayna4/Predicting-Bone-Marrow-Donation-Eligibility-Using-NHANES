@@ -1,0 +1,652 @@
+---
+title: "Predicting Bone Marrow Donation Eligibility Using NHANES: A Case‑Study Logistic Regression Model"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+#install.packages("psych")
+#Clear the environment
+rm(list=ls())
+set.seed(1113)
+library(nhanesA)
+library(dplyr)
+library(ggplot2)
+library(janitor) #where is this used
+library(broom)
+library(stringr)
+library(tibble)
+```
+
+
+load in the table needed for the project
+```{r tables}
+
+
+perscription <- nhanes("RXQ_RX_F")
+demo    <- nhanes("DEMO_F")     # demographics
+mcq     <- nhanes("MCQ_F")      # medical conditions (asthma, arthritis, cancer, seizures, thyroid, COPD, kidney disease)
+bmx     <- nhanes("BMX_F")      # height, weight, BMI, waist, DXA subset
+arq     <- nhanes("ARQ_F")      # arthritis details
+diq     <- nhanes("DIQ_F")      # diabetes questionnaire
+glu     <- nhanes("GLU_F")      # fasting glucose
+hba1c   <- nhanes("GHB_F")      # HbA1c
+bpq     <- nhanes("BPQ_F")      # blood pressure questionnaire
+bpx     <- nhanes("BPX_F")      # blood pressure exam
+cdq     <- nhanes("CDQ_F")      # cardiovascular disease questionnaire
+hepb    <- nhanes("HEPB_S_F")   # hepatitis B surface antigen ("HEPB_S_F")
+hepc    <- nhanes("HEPC_F")     # hepatitis C antibody
+hiv     <- nhanes("HIV_F")      # HIV antibody
+albcr   <- nhanes("ALB_CR_F")   # urinary albumin/creatinine (kidney)
+cbc     <- nhanes("CBC_F")      # complete blood count (anemia)
+dpq     <- nhanes("DPQ_F")      # depression questionnaire (PHQ-9)
+thyroid <- nhanes("THYROD_F")   # thyroid labs
+biopro <- nhanes("BIOPRO_F")   # iron status labs
+folate <- nhanes("FOLATE_F")   # folate & B12 labs
+consumerBehavior <- nhanes("CBQ_F")
+currentHealth <- nhanes("HSQ_F")
+housingChar <- nhanes("HOQ_F")
+coag <- nhanes("COAG_f")
+
+# --- Merge everything by SEQN (participant ID) ---
+
+allFacts <- demo %>%
+  left_join(mcq,     by="SEQN") %>%
+  left_join(arq,     by="SEQN") %>%
+  left_join(diq,     by="SEQN") %>%
+  left_join(glu,     by="SEQN") %>%
+  left_join(hba1c,   by="SEQN") %>%
+  left_join(bpq,     by="SEQN") %>%
+  left_join(bpx,     by="SEQN") %>%
+  left_join(cdq,     by="SEQN") %>%
+  left_join(hepb,    by="SEQN") %>%
+  left_join(hepc,    by="SEQN") %>%
+  left_join(hiv,     by="SEQN") %>%
+  left_join(albcr,   by="SEQN") %>%
+  left_join(cbc,     by="SEQN") %>%
+  left_join(dpq,     by="SEQN") %>%
+  left_join(thyroid, by="SEQN") %>%
+  left_join(biopro,  by="SEQN") %>%
+  left_join(folate,  by="SEQN") %>%
+  left_join(bmx,     by="SEQN") %>%
+  left_join(perscription, by="SEQN") %>%
+  left_join(consumerBehavior, by="SEQN") %>%
+  left_join(currentHealth, by="SEQN") %>%
+  left_join(housingChar, by="SEQN") %>%
+  mutate(RIDAGEYR = as.numeric(as.character(RIDAGEYR))) %>%
+  filter(!is.na(RIDAGEYR))
+
+
+```
+medicines to grep out
+
+```{r med}
+matches_any <- function(text, pattern_vec) {
+  any(stringr::str_detect(text, stringr::regex(paste(pattern_vec, collapse = "|"), ignore_case = TRUE)))
+}
+
+# Non-systemic steroids we do NOT want to use to exclude (daily inhalers acceptable)
+non_systemic_steroids <- c(
+  "\\bfluticasone\\b", "\\bbudesonide\\b", "\\bmometasone\\b", "\\bbeclomethasone\\b",
+  "\\btriamcinolone nasal\\b", "\\bfluticasone salmeterol\\b", "\\bfluticasone vilanterol\\b",
+  "\\bformoterol\\b", "\\bsalmeterol\\b", "\\bindacaterol\\b", "\\btiotropium\\b", "\\bumec \\w*"
+)
+
+# Systemic corticosteroids (oral/IV) – disqualify if chronic/dependent
+systemic_steroids <- c("\\bprednisone\\b", "\\bmethylprednisolone\\b", "\\bdexamethasone\\b",
+                       "\\bhydrocortisone\\b", "\\bprednisolone\\b", "\\btriamcinolone\\b")
+
+# Allergy/anaphylaxis severe management proxies
+severe_allergy <- c("\\bepinephrine auto injector\\b", "\\bepipen\\b", "\\badrenaline auto injector\\b")
+
+# Anemia treatments:
+aplastic_anemia <- c("\\beltrombopag\\b", "\\bromiplostim\\b", "\\bantithymocyte globulin\\b",
+                     "\\bcyclosporine\\b", "\\btacrolimus\\b")
+hemolytic_anemia <- c("\\brituximab\\b", "\\bprednisone\\b")
+
+
+#only for the ones I want?
+# Arthritis DMARDs/biologics
+#dmards <- c("\\bmethotrexate\\b", "\\bsulfasalazine\\b", "\\bleflunomide\\b", "\\bhydroxychloroquine\\b")
+#arthritis_biologics <- c("\\badalimumab\\b", "\\binfliximab\\b", "\\betanercept\\b",
+ #                         "\\bcertolizumab\\b", "\\bgolimumab\\b", "\\bustekinumab\\b",
+  #                        "\\bsecukinumab\\b", "\\bixekizumab\\b", "\\btocilizumab\\b")
+
+# Asthma disqualifiers: systemic steroid dependence proxy
+asthma_oral_steroids <- systemic_steroids # reuse; inhaled are excluded above
+
+# Autoimmune disorders meds
+lupus_meds <- c("\\bhydroxychloroquine\\b", "\\bbelimumab\\b", "\\bmycophenolate\\b",
+                "\\bazathioprine\\b", "\\bcyclophosphamide\\b")
+ms_meds <- c("\\binterferon beta\\b", "\\bglatiramer\\b", "\\bfingolimod\\b", "\\bdimethyl fumarate\\b",
+             "\\bteriflunomide\\b", "\\bnatalizumab\\b", "\\bocrelizumab\\b")
+myasthenia_meds <- c("\\bpyridostigmine\\b", "\\bazathioprine\\b", "\\bmycophenolate\\b",
+                     "\\bprednisone\\b", "\\btacrolimus\\b", "\\bivig\\b")
+psoriasis_meds <- c("\\bmethotrexate\\b", "\\bcyclosporine\\b", "\\bustekinumab\\b",
+                    "\\bsecukinumab\\b", "\\bixekizumab\\b", "\\badalimumab\\b", "\\betanercept\\b")
+raynaud_meds <- c("\\bnifedipine\\b", "\\bamlodipine\\b", "\\bdiltiazem\\b", "\\bprazosin\\b")
+vitiligo_meds <- c("\\btacrolimus ointment\\b", "\\bpimecrolimus\\b", "\\bphototherapy\\b") # weak proxy
+
+# Bipolar – lithium
+bipolar_lithium <- c("\\blithium\\b", "\\blithium carbonate\\b")
+
+# Cancer – chemotherapy, targeted therapies, and history proxies
+chemo_agents <- c("\\bmethotrexate\\b", "\\bcyclophosphamide\\b", "\\bdoxorubicin\\b",
+                  "\\bvincristine\\b", "\\bvinblastine\\b", "\\bfluorouracil\\b", "\\bcapecitabine\\b",
+                  "\\bcarboplatin\\b", "\\bcisplatin\\b", "\\bpaclitaxel\\b", "\\bdocetaxel\\b",
+                  "\\btemozolomide\\b", "\\bimatinib\\b", "\\brituximab\\b", "\\btrastuzumab\\b",
+                  "\\bnilotinib\\b", "\\bdasatinib\\b")
+hormonal_cancer <- c("\\btamoxifen\\b", "\\banastrozole\\b", "\\bletrozole\\b", "\\bfulvestrant\\b")
+
+# Chemical dependency – treatment proxies (weak)
+substance_treatment <- c("\\bnaltrexone\\b", "\\bbuprenorphine\\b", "\\bsuboxone\\b", "\\bdisulfiram\\b")
+
+# COPD – long-acting bronchodilators
+copd_meds <- c("\\btiotropium\\b", "\\bumec\\w*", "\\bindacaterol\\b", "\\broflumilast\\b")
+
+# Diabetes – injectables
+insulins <- c("\\binsulin\\b", "\\binsulin glargine\\b", "\\binsulin detemir\\b", "\\binsulin aspart\\b",
+              "\\binsulin lispro\\b", "\\binsulin zinc\\b")
+
+# HIV/AIDS – antiretrovirals
+arvs <- c("\\btenofovir\\b", "\\bemtricitabine\\b", "\\befavirenz\\b", "\\braltegravir\\b",
+          "\\bdolutegravir\\b", "\\bbictegravir\\b", "\\britonavir\\b", "\\bdarunavir\\b",
+          "\\batazanavir\\b", "\\blopinavir\\b", "\\bnevirapine\\b")
+
+# Kidney disease – dialysis and CKD meds
+kidney_meds <- c("\\bsevelamer\\b", "\\bcalcium acetate\\b", "\\bsodium bicarbonate\\b",
+                 "\\bsodium polystyrene\\b", "\\berythropoietin\\b", "\\bdarbepoetin\\b")
+
+# Heart disease / clot history – strong proxies
+antiplatelets <- c("\\bclopidogrel\\b", "\\bprasugrel\\b", "\\bticagrelor\\b")
+anticoagulants <- c("\\bwarfarin\\b", "\\bcoumadin\\b", "\\brivaroxaban\\b", "\\bapixaban\\b",
+                    "\\bedoxaban\\b", "\\bdabigatran\\b")
+antianginals <- c("\\bnitroglycerin\\b", "\\bisosorbide\\b")
+
+# Hemophilia / bleeding disorders – factor products (rare in NHANES RX)
+bleeding_disorder <- c("\\bfactor viii\\b", "\\bfactor ix\\b", "\\bvon willebrand factor\\b", "\\bdesmopressin\\b")
+
+# Seizures – anticonvulsants (for exclusion if uncontrolled/recent; proxy only)
+seizure_meds <- c("\\blevetiracetam\\b", "\\bvalproate\\b", "\\bdivalproex\\b", "\\bcarbamazepine\\b",
+                  "\\btopiramate\\b", "\\bphenytoin\\b", "\\blamotrigine\\b")
+
+# Transplant – immunosuppressants
+transplant_meds <- c("\\btacrolimus\\b", "\\bcyclosporine\\b", "\\bsirolimus\\b",
+                     "\\bmycophenolate\\b")
+allMeds <- c(non_systemic_steroids,systemic_steroids,severe_allergy,aplastic_anemia,hemolytic_anemia, asthma_oral_steroids,lupus_meds,ms_meds,myasthenia_meds,psoriasis_meds,vitiligo_meds,raynaud_meds,bipolar_lithium,chemo_agents,hormonal_cancer,substance_treatment,copd_meds,insulins,arvs,kidney_meds,antiplatelets,anticoagulants,antianginals,bleeding_disorder,seizure_meds,transplant_meds)
+```
+
+
+
+	
+```{r observed}
+
+cat("Disqualifying Health Conitions Used")
+
+
+
+
+
+health_table <- tribble(
+  ~health_condition,     ~further_specification,                                                                 ~health_indicators,                                                                                                                               ~covariates,
+  #________________AGE______________________________
+  "age",
+  "younger than 18 or older than 60",
+  "",
+  "RIDAGEYR",
+  # ---------------- SEVERE ALLERGY ----------------
+  "allergySevere",
+  "If anaphylactic reaction or other serious reaction (such as severe hypotension / hypertension, or respiratory arrest) to any allergen, anesthesia, or latex",
+  "EPINEPHRINE AUTO INJECTOR, EPIPEN, ADRENALINE AUTO INJECTOR",
+  "RXDDRUG",
+  # ---------------- ANEMIA ----------------
+  "anemia",
+  "Aplastic anemia; Hemolytic anemia",
+  "Hemoglobin < 10 AND hematocrit < 25",
+  "LBXHGB, LBXHCT",
+
+  
+
+  # ---------------- ARTHRITIS ----------------
+  "arthritis",
+  "Osteoarthritis – if severe, Psoriatic, Reactive, Rheumatoid",
+  "dmards, arthritis_biologics",
+  "MCQ191",
+
+  # ---------------- ASTHMA ----------------
+  "asthma",
+  "If less than 12 months since the last severe attack requiring oral or IV steroids or emergency care. Also, if dependent on oral steroids. ",
+  "Self-reported asthma OR systemic steroid use",
+  "MCQ050, RXDDRUG",
+  
+  #________________Autoimmune______________
+  "autoimmune disorders",
+  "Lupus, Multiple Sclerosis, Myasthenia Gravis, Psoriasis, Raynaud's Disease, Vitiligo",
+  "Self-reported (Psoriasis), meds (Lupus, Multiple Sclerosis, Myasthenia Gravis, Psoriasis, Raynaud's Disease, Vitiligo)",
+  "MCQ070, RXDDRUG",
+
+  # ---------------- BIPOLAR ----------------
+  "Bipolar Disorder",
+  "If currently being treated with lithium or any inpatient medical treatment within the past two years.",
+  "bipolar_lithium",
+  "RXDDRUG",
+
+
+  # ---------------- COPD ----------------
+  "Chronic Obstructive Pulmary Disease",
+  "COPD",
+  "copd_meds and questions",
+  "MCQ160G, MCQ160K",
+
+  # ---------------- CELIAC ----------------
+  "celiac",
+  "",
+  "Self-reported celiac disease",
+  "MCQ080",
+
+  # ---------------- CANCER ----------------
+  "cancer",
+  "If any history of cancer treated with radiation and/or chemotherapy, had Leukemia, Lymphoma, Melanoma, or a blood-based malignancy such as Myeloma or Polycythemia Vera",
+  "Questions and Drugs",
+  "MCQ230A–MCQ230D, RXDDRUG",
+  
+  
+  #_______________Diabetes________________
+  "diabetes",
+  "Type I Diabetes, or Type II Diabetes requiring insulin",
+  "Meds",
+  "RXDDRUG",
+
+  # ---------------- HIV ----------------
+  "hiv",
+  "If diagnosed or had confirmed positive test",
+  "Lab test results",
+  "LBDHI, RXDDRUG",
+
+  # ---------------- HEP B +C ----------------
+  "hepatitis",
+  "Viral Hepatitis B, or Viral Heptatitis C",
+  "test results hep b and hep c",
+  "LBXHBS,LBXHBS, LBDHCV",
+ 
+
+  # ---------------- HEART DISEASE ----------------
+  "heartDisease",
+  "If diagnosed with Cardiomyopathy, or had a heart attack, a pacemaker, coronary artery bypass, stents, stroke, TIA, or an aneurysm.",
+  "Questions, Drugs",
+  "MCQ160E, MCQ160F, RXDDRUG",
+
+  # ---------------- HIGH BLOOD PRESSURE ----------------
+  "highBloodPressure",
+  "If uncontrolled, or if consistently above 160 for systolic or above 100 for diastolic while at rest, with or without medication.",
+  "Mean systolic > 160 OR mean diastolic > 100", 
+  "BPXSY1–BPXSY4, BPXDI1–BPXDI4",
+
+  # ---------------- THROMBOCYTOPENIA ----------------
+  "thrombocytopenia",
+  "",
+  "Platelet count < 150",
+  "LBXPLTSI",
+
+  # ---------------- THYROID ----------------
+  "thyroidDisease",
+  "Hyperthyroid or Hypothyroid – if untreated",
+  "Thyroid stimulating hormone and Free Thyroxine",
+  "LBXTSH1, LBXT4F,RXDDRUG",
+  
+  
+  #______________transplants_________________
+  "transplant recipient",
+  "",
+  "medicines",
+  "RXDDRUG"
+)
+
+health_table
+
+
+
+
+```
+	
+	
+```{r mutate}
+newFacts <- allFacts %>%
+  filter(RIDAGEYR >= 18 & RIDAGEYR <= 60) %>%
+  mutate(
+    
+    anemia = ifelse(LBXHGB < 10 & LBXHCT <25,1,0),
+    
+     #meds 
+    meds = ifelse(str_detect(tolower(RXDDRUG), paste(allMeds, collapse="|")),1,0),
+    
+    allergySevere = ifelse(RXDDRUG %in% c("EPINEPHRINE AUTO INJECTOR", "EPIPEN", "ADRENALINE AUTO INJECTOR"),1,0),
+    
+    arth = ifelse(MCQ191 %in% c("Rheumatoid arthritis", "Psoriatic arthritis", 
+                                  "Reactive arthritis"), 1, 0),
+    #yes to q, oral or IV steriods
+    asthma = ifelse(MCQ050 == "Yes" | RXDDRUG %in% c("PREDNISONE", "METHYLPREDNISOLONE", "DEXAMETHASONE", "HYDROCORTISONE", "PREDNISOLONE", "TRIAMCINOLONE") ,1,0),
+
+    
+    #bipolar lithium drugs
+    bipolar = ifelse(RXDDRUG %in% c("LITHIUM", "LITHIUM CARBONATE"),1,0),
+    
+    psoriasis = ifelse(MCQ070 == "Yes",1,0),
+    
+    copd = ifelse(MCQ160G == "Yes" | MCQ160K == "Yes", 1, 0),
+    
+    celiac = ifelse(MCQ080 =="Yes",1,0),
+    
+    cancer = if_else(
+    rowSums(across(c(MCQ230A, MCQ230B, MCQ230C, MCQ230D), ~ .x %in% c("Melanoma", "Leukemia", "Myeloma", "Polycythemia"))) > 0,
+    1, 0
+  ),
+  
+    
+    
+    hiv = ifelse( LBDHI=="Positive",1,0),
+    
+    hpvb = ifelse( LBXHBS=="Positive",1,0),
+    
+    hpvc = ifelse( LBXHBS== "Positive" |LBDHCV == "Positive",1,0),
+
+
+    heartDisease = ifelse(MCQ160E =="Yes" | MCQ160F == "Yes",1,0),
+    
+    
+    #need to get confirmation on these
+    #meds = ifelse(str_detect(tolower(RXDDRUG), paste(allMeds, collapse="|")),1,0),
+
+    
+   highBloodPressure = ifelse(
+  (rowMeans(cbind(BPXSY1, BPXSY2, BPXSY3, BPXSY4), na.rm = TRUE) > 160) |
+  (rowMeans(cbind(BPXDI1, BPXDI2, BPXDI3, BPXDI4), na.rm = TRUE) > 100),
+  1, 0
+),
+
+
+
+    #kidney = ifelse(LBXSCR == "Positive",1,0),
+    
+    thrombocytopenia = ifelse(as.numeric(LBXPLTSI) < 150, 1,0),
+
+    #thyroid disease
+    thyroidDisease = ifelse((as.numeric(LBXTSH1) > 4.5 & as.numeric(LBXT4F) < 0.8) |as.numeric(LBXTSH1) < 0.4 & as.numeric(LBXT4F) > 1.8,1,0)
+  ) %>%
+  rowwise() %>%
+  
+  mutate(disease_count = rowSums(across(anemia:thyroidDisease), na.rm = TRUE),
+                eligNum = ifelse(disease_count == 0, 1, 0),
+                elig = factor(
+                  eligNum,
+                  levels = c(0, 1),
+                  labels = c("Ineligible", "Eligible")
+                )
+        #notElib = !elig
+         ) %>%
+  ungroup() %>%
+  filter(!is.na(DMDMARTL) & !is.na(DMDHHSIZ) & !is.na(DMDEDUC2)
+         & DMDMARTL!="Refused" & DMDMARTL != "Don't know"
+         & DMDEDUC2 !="Don't Know" & DMDEDUC2 != "Refused")
+
+newFacts <- droplevels(newFacts)
+  
+  
+```
+
+
+
+```{r descriptiveStats}
+
+newFacts %>%
+  ggplot(aes(x = elig))+
+  geom_bar() +
+  labs(
+    title = "Figure 1: Eligibility the Donate Bone Marrow across NHANES dataset",
+    x = "Eligibility",
+    y = "Count"
+  )+
+  theme_minimal()
+
+#DMDMARL descriptive statistic
+#cat("\nTable 1: Marital Status Descriptive Statistics\n")
+newFacts %>%
+  tabyl(DMDMARTL) %>%              # frequency table
+  adorn_pct_formatting(digits = 1) %>%  # add percentages
+  adorn_totals("row")           # add total row
+
+
+#cat("\nTable 1: Education Level Descriptive Statistics\n")
+newFacts %>%
+  tabyl(DMDEDUC2) %>%              # frequency table
+  adorn_pct_formatting(digits = 1) %>%  # add percentages
+  adorn_totals("row")           # add total row
+
+
+#DMDHHSIZ descriptive statistic
+#cat("\nTable 2: Household Size Descriptive Statistics\n")
+newFacts %>%
+  summarise(
+    mean_HHSIZ = mean(DMDHHSIZ, na.rm = TRUE),
+    sd_HHSIZ   = sd(DMDHHSIZ, na.rm = TRUE),
+    min_HHSIZ  = min(DMDHHSIZ, na.rm = TRUE),
+    max_HHSIZ = max(DMDHHSIZ, na.rm = TRUE),
+    median_HHSIZ = median(DMDHHSIZ, na.rm = TRUE),
+  )
+#maybe plot a histogram
+
+```
+
+
+```{r marandhhsz}
+
+#set up for a marraige chi square test - this shouldn't be needed anymore because nothing should technically be getting knocked out
+mar <- with(
+  newFacts,
+  table(
+    elig,
+    DMDMARTL
+  )
+)
+
+cat("Table: Eligibility by Marital Status\n")
+
+marchi <- chisq.test(mar)
+marchi$data.name = "Eligibility by Marital status"
+cat("\nTable 5: Standardized Residuals Eligibility by Marital Status\n")
+addmargins(marchi$stdres)
+#|#std residual| ≥ 2 → important contributor to the association
+marchi
+
+
+#set up for a marraige chi square test - this shouldn't be needed anymore because nothing should technically be getting knocked out
+ed <- with(
+  newFacts,
+  table(
+    elig,
+    DMDEDUC2
+  )
+)
+
+cat("Table: Eligibility by Education Level\n")
+
+edchi <- chisq.test(ed)
+edchi$data.name = "Eligibility by Education Level"
+addmargins(edchi$stdres)
+#|#std residual| ≥ 2 → important contributor to the association
+edchi
+chi_test_edu_summary <-
+  tibble(test = "Pearson Chi Squared Test",
+         'X^2' = edchi$statistic,
+         df = edchi$parameter,
+         'p-value' = edchi$p.value)
+
+chi_test_mar_summary<-
+  tibble(test = "Pearson Chi Squared Test",
+         'X^2' = marchi$statistic,
+         df = marchi$parameter,
+         'p-value' = marchi$p.value)
+
+chi_test_edu_summary
+
+chi_test_mar_summary
+
+
+
+
+#t test for the household size
+print("Household Size")
+ttest = t.test(DMDHHSIZ ~ elig, data = newFacts)
+ttest$data.name = "Eligibility by Household Size"
+
+t_test_summary <- 
+  tibble( test = "Welch Two Sample T-test",
+          t_value = ttest$statistic, df = ttest$parameter,
+          p_value = ttest$p.value, mean_ineligible = ttest$estimate[1],
+          mean_eligible = ttest$estimate[2], 
+          ci_95 = paste0("[", round(ttest$conf.int[1], 4), ", ", 
+          round(ttest$conf.int[2], 4), "]") ) 
+t_test_summary
+
+
+
+
+
+```
+
+```{r glm}
+newFacts <- 
+  newFacts %>%
+  filter(DMDMARTL!="Refused" & DMDMARTL != "Don't know") %>%
+  mutate(
+    eligNum = ifelse(elig =="Eligible",1,0)
+  )
+
+#unadjusted multivarient regression analysis
+marreg = glm(eligNum ~ DMDMARTL, family = binomial, data = newFacts)
+hhsizreg = glm(eligNum ~ DMDHHSIZ, family = binomial, data = newFacts)
+
+#adjusted full multivarient regression model
+full = glm(eligNum ~ DMDMARTL +DMDHHSIZ, family = binomial, data = newFacts)
+
+
+
+
+AIC(marreg, hhsizreg, full)
+
+
+coef = c(coef(hhsizreg),coef(marreg),coef(full))
+oddsRatio = exp(coef)
+
+# Unadjusted models
+mod_edu  <- glm(elig ~ DMDEDUC2, data = newFacts, family = binomial)
+mod_hhsz <- glm(elig ~ DMDHHSIZ, data = newFacts, family = binomial)
+mod_mar  <- glm(elig ~ DMDMARTL, data = newFacts, family = binomial)
+
+# Full adjusted model
+mod_full <- glm(
+  elig ~ DMDHHSIZ + DMDMARTL + DMDEDUC2, #+ INDHHIN2 + INDFMPIR,
+  data = newFacts,
+  family = binomial
+)
+library(broom)
+library(dplyr)
+library(purrr)
+
+models <- list(
+  edu  = mod_edu,
+  hhsz = mod_hhsz,
+  mar  = mod_mar,
+  full = mod_full
+)
+
+model_comp <- map_df(names(models), function(m) {
+  mod <- models[[m]]
+  tibble(
+    model = m,
+    df = length(coef(mod)),
+    AIC = AIC(mod),
+    logLik = as.numeric(logLik(mod)),
+    deviance = mod$deviance,
+    N = nobs(mod)
+  )
+})
+
+# Add ΔAIC (difference from best model)
+model_comp <- model_comp %>%
+  mutate(delta_AIC = AIC - min(AIC))
+
+model_comp
+
+
+
+
+extract_or_table <- function(model, model_name) {
+  tidy(model, conf.int = TRUE) %>%
+    mutate(
+      OR = exp(estimate),
+      OR_low = exp(conf.low),
+      OR_high = exp(conf.high),
+      model = model_name
+    ) %>%
+    dplyr::select(model, term, OR, OR_low, OR_high, p.value)
+}
+
+or_table <- bind_rows(
+  extract_or_table(mod_edu,  "Unadjusted: Education"),
+  extract_or_table(mod_hhsz, "Unadjusted: Household Size"),
+  extract_or_table(mod_mar,  "Unadjusted: Marital Status"),
+  extract_or_table(mod_full, "Full Adjusted Model")
+)
+
+or_table
+
+
+
+
+
+```
+
+
+
+
+```{r predict}
+marital_levels <- c("Married", "Widowed", "Divorced", "Separated", 
+                    "Never married", "Living with partner")
+
+education_levels <- c("Less Than 9th Grade",
+                      "9-11th Grade (Includes 12th grade with no diploma)",
+                      "High School Grad/GED or Equivalent",
+                      "Some College or AA degree",
+                      "College Graduate or above")
+
+household_sizes <- 1:7   # NHANES range
+
+
+#create all possible combinations
+case_grid <- expand.grid(
+  DMDMARTL = marital_levels,
+  DMDEDUC2 = education_levels,
+  DMDHHSIZ = household_sizes
+)
+
+#predict eligibility for each case
+case_grid$predicted_prob <- predict(
+  mod_full,
+  newdata = case_grid,
+  type = "response"
+)
+
+#sort cases
+case_grid_sorted <- case_grid %>%
+  arrange(desc(predicted_prob))
+
+
+head(case_grid_sorted,15)
+tail(case_grid_sorted,15)
+
+```
+
+
+
+
